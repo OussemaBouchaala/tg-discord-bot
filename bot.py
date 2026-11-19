@@ -293,7 +293,9 @@ async def add_link_relay(
            if rule["keywords"] else "• **Only posts containing:** any post with a link\n")
         + (f"• **Labels:** Monday → `{template_list[0]}` … Sunday → `{template_list[6]}`"
            if by_weekday else f"• **First Template:** `{template_list[0]}`")
+        + "\n• 🔎 Checking today's earlier posts…"
     )
+    asyncio.create_task(report_today_scan(interaction, rule["id"]))
 
 
 # ==========================================
@@ -337,8 +339,16 @@ async def add_file_relay(
         f"• **Telegram Source:** `{rule['tg_channel_id']}`\n"
         f"• **File names containing:** {', '.join('`' + f + '`' for f in filters)}\n"
         f"• **Days (every week):** {days_label(day_list)}\n"
-        f"• **Target Channel:** {discord_channel.mention}"
+        f"• **Target Channel:** {discord_channel.mention}\n"
+        f"• 🔎 Checking today's earlier posts…"
     )
+    asyncio.create_task(report_today_scan(interaction, rule["id"]))
+
+
+@tree.command(name="check_today", description="Re-check today's earlier Telegram posts for one rule and send what matches")
+async def check_today(interaction: discord.Interaction, rule_id: str):
+    await interaction.response.send_message(f"🔎 Checking today's posts for rule `{rule_id.strip()}`…")
+    asyncio.create_task(report_today_scan(interaction, rule_id.strip()))
 
 
 # ==========================================
@@ -699,6 +709,98 @@ async def catch_up_once():
             missed += 1
         if missed:
             print(f"[Catch-up] Processed {missed} message(s) from {configured_id}")
+
+
+# ==========================================
+# TODAY SCAN: posts that arrived before a rule existed
+# ==========================================
+async def scan_today_for_rule(rule_id: str) -> str:
+    """Send today's (Tunisia date) earlier posts that match one rule. Only looks at messages
+    up to the channel's last handled ID; newer ones go through the normal path, so no duplicates."""
+    cfg = cm.load_config()
+    rule = next((r for r in cfg["link_relays"] if r["id"] == rule_id), None)
+    kind = "link"
+    if rule is None:
+        rule = next((r for r in cfg["file_relays"] if r["id"] == rule_id), None)
+        kind = "file"
+    if rule is None:
+        return f"❌ No link or file relay with ID `{rule_id}`."
+
+    entity = await resolve_channel(rule["tg_channel_id"])
+    key = chat_key(tg_utils.get_peer_id(entity))
+    upto = cfg.get("tg_last_ids", {}).get(key)
+    if upto is None:
+        latest = await tg_client.get_messages(entity, limit=1)
+        upto = latest[0].id if latest else 0
+
+        def init(c, key=key, upto=upto):
+            c.setdefault("tg_last_ids", {}).setdefault(key, upto)
+        cm.update_config(init)
+
+    now_tn = datetime.now(TUNIS)
+    start = datetime(now_tn.year, now_tn.month, now_tn.day, tzinfo=TUNIS).astimezone(timezone.utc)
+    channel = bot.get_channel(rule["discord_channel_id"])
+    if not channel:
+        return "❌ I can't see the Discord channel for this rule."
+
+    sent, held = 0, 0
+    idx = rule.get("current_index", 0)
+    new_pending = []
+    async for msg in tg_client.iter_messages(entity, offset_date=start, reverse=True, limit=300):
+        if msg.id > upto:
+            break
+        msg_day = msg.date.astimezone(TUNIS).date()
+        if msg_day != now_tn.date():
+            continue
+        text = msg.raw_text or ""
+        if kind == "link":
+            if not text_has_keyword(rule, text):
+                continue
+            urls = extract_urls(msg, text)
+            if not urls:
+                continue
+            dow = day_from_text(text)
+            send_time = rule.get("send_time")
+            if send_time and now_tn.strftime("%H:%M") < send_time:
+                new_pending += [{"k": short_id(), "url": u, "date": msg_day.isoformat(), "dow": dow} for u in urls]
+                held += len(urls)
+                continue
+            templates = rule.get("templates") or ["{link}"]
+            for u in urls:
+                tpl, idx = pick_template(rule, templates, msg_day, idx, dow)
+                await channel.send(tpl.replace("{link}", u))
+                sent += 1
+        else:
+            if msg.file and in_days(rule, msg_day):
+                name = file_display_name(msg)
+                if file_name_matches(rule, name) and await send_file(msg, name, [rule]):
+                    sent += 1
+
+    def apply(c, rid=rule_id, idx=idx, new_pending=new_pending):
+        for r in c["link_relays"]:
+            if r["id"] == rid:
+                r["current_index"] = idx
+                r.setdefault("pending", []).extend(new_pending)
+    if kind == "link" and (sent or new_pending):
+        cm.update_config(apply)
+
+    what = "link(s)" if kind == "link" else "file(s)"
+    if sent or held:
+        return (f"✅ Today's earlier posts for `{rule_id}`: sent {sent} {what}"
+                + (f", holding {held} until {rule['send_time']} Tunisia time" if held else "") + ".")
+    return f"ℹ️ No matching posts from earlier today for `{rule_id}`."
+
+
+async def report_today_scan(interaction: discord.Interaction, rule_id: str):
+    try:
+        result = await scan_today_for_rule(rule_id)
+    except Exception as e:
+        result = f"❌ Couldn't check today's posts: {e}"
+    print(f"[Today scan] {result}")
+    try:
+        await interaction.followup.send(result)
+    except Exception as e:
+        print(f"[Today scan] couldn't reply in Discord: {e}")
 
 
 async def catch_up_loop():
