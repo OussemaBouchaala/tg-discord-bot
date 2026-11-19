@@ -200,10 +200,12 @@ async def send_file(message, original_name, rules) -> bool:
 
 
 def render_template(tpl: str, url: str) -> str:
-    """Text on the first line, link on its own line. '\\n' typed in a template also becomes a new line."""
+    """'## text' (Discord heading) on the first line, link on its own line. '\\n' typed in a template also becomes a new line."""
     tpl = tpl.replace("\\n", "\n")
     if tpl.rstrip().endswith("{link}"):
         text = tpl.rstrip()[: -len("{link}")].rstrip()
+        if text and not text.startswith("#"):
+            text = f"## {text}"  # Discord heading
         return f"{text}\n{url}" if text else url
     return tpl.replace("{link}", url)
 
