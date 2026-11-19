@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon import utils as tg_utils
+from telethon.tl.types import MessageEntityTextUrl
 
 import config_manager as cm
 
@@ -68,11 +69,106 @@ def parse_send_time(raw: str):
     return f"{h:02d}:{mi:02d}"
 
 
-def pick_template(rule, templates, msg_date, idx):
-    """Return (template, next_idx). Weekday mode: Monday-first list picked by the
-    link's own Tunisia date. Otherwise plain rotation."""
+DAY_NAMES = {
+    "الإثنين": 0, "الاثنين": 0, "الأثنين": 0,
+    "الثلاثاء": 1,
+    "الأربعاء": 2, "الاربعاء": 2,
+    "الخميس": 3,
+    "الجمعة": 4,
+    "السبت": 5,
+    "الأحد": 6, "الاحد": 6,
+}
+
+
+def day_from_text(text: str):
+    """Weekday (Monday=0) named first in the post text, e.g. 'الخميس' -> 3, else None."""
+    best = None
+    for name, dow in DAY_NAMES.items():
+        pos = text.find(name)
+        if pos != -1 and (best is None or pos < best[0]):
+            best = (pos, dow)
+    return best[1] if best else None
+
+
+def extract_urls(message, text: str) -> list:
+    """Visible URLs plus hidden hyperlinks (text with a URL behind it), in order, no duplicates."""
+    urls = []
+    for u in URL_REGEX.findall(text):
+        if u not in urls:
+            urls.append(u)
+    for ent in (getattr(message, "entities", None) or []):
+        if isinstance(ent, MessageEntityTextUrl) and ent.url.startswith(("http://", "https://")) and ent.url not in urls:
+            urls.append(ent.url)
+    return urls
+
+
+def split_list(raw: str) -> list:
+    """'a | b|c' -> ['a', 'b', 'c']"""
+    return [x.strip() for x in (raw or "").split("|") if x.strip()]
+
+
+def text_has_keyword(rule, text: str) -> bool:
+    """Link relays: no keywords = every post; otherwise the post must contain at least one."""
+    keywords = rule.get("keywords") or []
+    if not keywords:
+        return True
+    low = (text or "").lower()
+    return any(k.lower() in low for k in keywords)
+
+
+def file_name_matches(rule, name: str) -> bool:
+    filters = rule.get("file_filters") or split_list(rule.get("file_filter", "*")) or ["*"]
+    low = (name or "").lower()
+    return any(f == "*" or f.lower() in low for f in filters)
+
+
+def parse_date(raw: str):
+    try:
+        return datetime.strptime(raw.strip(), "%Y-%m-%d").date()
+    except (ValueError, AttributeError):
+        return None
+
+
+def in_date_range(rule, day) -> bool:
+    """day = Tunisia date of the Telegram post. Empty from/to = no limit on that side."""
+    f, t = parse_date(rule.get("from_date") or ""), parse_date(rule.get("to_date") or "")
+    return (f is None or day >= f) and (t is None or day <= t)
+
+
+def file_display_name(message) -> str:
+    name = message.file.name
+    if not name:
+        name = f"telegram_file{message.file.ext or ''}"
+    return name
+
+
+async def send_file(message, original_name, rules) -> bool:
+    """Download once, upload to each rule's channel with the original name, delete the temp file."""
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    local_path = None
+    ok = True
+    try:
+        local_path = await message.download_media(
+            file=os.path.join(DOWNLOAD_DIR, f"{short_id()}_{os.path.basename(original_name)}"))
+        for rule in rules:
+            target_ch = bot.get_channel(rule.get("discord_channel_id") or rule.get("file_channel_id"))
+            if target_ch:
+                await target_ch.send(file=discord.File(local_path, filename=original_name))
+    except Exception as e:
+        ok = False
+        print(f"[File Relay Error]: {e}")
+    finally:
+        if local_path and os.path.exists(local_path):
+            os.remove(local_path)
+    return ok
+
+
+def pick_template(rule, templates, msg_date, idx, dow=None):
+    """Return (template, next_idx). Weekday mode: Monday-first list, picked by the
+    weekday named in the post (if any), else by the post's own Tunisia date.
+    Otherwise plain rotation."""
     if rule.get("by_weekday") and len(templates) == 7:
-        return templates[msg_date.weekday()], idx
+        return templates[dow if dow is not None else msg_date.weekday()], idx
     idx = idx % len(templates)
     return templates[idx], (idx + 1) % len(templates)
 
@@ -109,7 +205,8 @@ def matches_telegram_chat(chat_id, username, configured_id: str) -> bool:
     discord_channel="Target Discord channel where formatted links will be sent",
     templates="Texts separated by '|' (e.g. 'استمارة يوم الإثنين {link} | استمارة يوم الثلاثاء {link}')",
     send_time="Optional HH:MM in Tunisia time (e.g. 21:00). Earlier links are held until then; later ones go out instantly",
-    by_weekday="Pick the text by the link's weekday (needs exactly 7 texts, Monday first) instead of rotating"
+    by_weekday="Pick the text by the link's weekday (needs exactly 7 texts, Monday first) instead of rotating",
+    keywords="Optional: only posts containing one of these words, separated by '|' (e.g. 'استمارة المتابعة اليومية')"
 )
 async def add_link_relay(
     interaction: discord.Interaction,
@@ -117,7 +214,8 @@ async def add_link_relay(
     discord_channel: discord.TextChannel,
     templates: str,
     send_time: str = "",
-    by_weekday: bool = False
+    by_weekday: bool = False,
+    keywords: str = ""
 ):
     template_list = parse_templates(templates)
     if not template_list:
@@ -141,6 +239,7 @@ async def add_link_relay(
         "current_index": 0,
         "send_time": send_time_norm,
         "by_weekday": bool(by_weekday),
+        "keywords": split_list(keywords),
         "pending": []
     }
     cfg["link_relays"].append(rule)
@@ -154,7 +253,10 @@ async def add_link_relay(
         + "\n"
         + (f"• **Send time:** `{send_time_norm}` Tunisia time (earlier links are held until then, later ones go out instantly)\n"
            if send_time_norm else "• **Send time:** instantly\n")
-        + f"• **First Template:** `{template_list[0]}`"
+        + (f"• **Only posts containing:** {', '.join('`' + k + '`' for k in rule['keywords'])}\n"
+           if rule["keywords"] else "• **Only posts containing:** any post with a link\n")
+        + (f"• **Labels:** Monday → `{template_list[0]}` … Sunday → `{template_list[6]}`"
+           if by_weekday else f"• **First Template:** `{template_list[0]}`")
     )
 
 
@@ -164,29 +266,67 @@ async def add_link_relay(
 @tree.command(name="add_file_relay", description="Action 2: Send files from Telegram to a Discord channel with their original name")
 @app_commands.describe(
     tg_channel_id="Telegram channel ID (e.g. -1001234567890) or @username",
-    file_filter="Filename keyword or extension (e.g. '.pdf', 'report', or '*' for all files)",
-    discord_channel="Discord channel where the file will be uploaded"
+    file_filter="Filename keywords/extensions separated by '|' (e.g. 'الدرس | .pdf'), or '*' for all files",
+    discord_channel="Discord channel where the files will be uploaded",
+    from_date="Optional YYYY-MM-DD: also send matching files posted since this day (past days are backfilled)",
+    to_date="Optional YYYY-MM-DD: stop relaying files posted after this day"
 )
 async def add_file_relay(
     interaction: discord.Interaction,
     tg_channel_id: str,
     file_filter: str,
-    discord_channel: discord.TextChannel
+    discord_channel: discord.TextChannel,
+    from_date: str = "",
+    to_date: str = ""
 ):
-    cfg = cm.load_config()
+    filters = split_list(file_filter) or ["*"]
+    f_date = parse_date(from_date) if from_date.strip() else None
+    t_date = parse_date(to_date) if to_date.strip() else None
+    if (from_date.strip() and not f_date) or (to_date.strip() and not t_date):
+        await interaction.response.send_message("❌ Dates must look like `2026-11-19` (YYYY-MM-DD).", ephemeral=True)
+        return
+    if f_date and t_date and t_date < f_date:
+        await interaction.response.send_message("❌ to_date is before from_date.", ephemeral=True)
+        return
+
+    await interaction.response.defer()  # resolving the channel can take a few seconds
     rule = {
         "id": short_id(),
         "tg_channel_id": tg_channel_id.strip(),
-        "file_filter": file_filter.strip(),
-        "discord_channel_id": discord_channel.id
+        "file_filter": " | ".join(filters),
+        "file_filters": filters,
+        "discord_channel_id": discord_channel.id,
+        "from_date": f_date.isoformat() if f_date else None,
+        "to_date": t_date.isoformat() if t_date else None,
     }
+    backfill_note = ""
+    today_tn = datetime.now(TUNIS).date()
+    if f_date and f_date <= today_tn:
+        # Messages up to the channel's current latest one are handled by the backfill;
+        # newer ones by the live listener / catch-up. That split avoids duplicates.
+        try:
+            entity = await resolve_channel(rule["tg_channel_id"])
+            latest = await tg_client.get_messages(entity, limit=1)
+            rule["backfill_until_id"] = latest[0].id if latest else 0
+            rule["backfill_last_id"] = 0
+            rule["backfill_done"] = False
+            backfill_note = f"\n• **Backfill:** matching files posted since `{rule['from_date']}` will be sent within a few minutes"
+        except Exception as e:
+            await interaction.followup.send(f"❌ Can't reach Telegram channel `{rule['tg_channel_id']}`: {e}")
+            return
+
+    cfg = cm.load_config()
     cfg["file_relays"].append(rule)
     cm.save_config(cfg)
-    await interaction.response.send_message(
+    date_range = (f"`{rule['from_date'] or 'any'}` → `{rule['to_date'] or 'no end'}`"
+                  if (f_date or t_date) else "no limit")
+    await interaction.followup.send(
         f"✅ **File Relay Added** (ID: `{rule['id']}`)\n"
         f"• **Telegram Source:** `{rule['tg_channel_id']}`\n"
-        f"• **File Filter:** `{rule['file_filter']}`\n"
+        f"• **File names containing:** {', '.join('`' + f + '`' for f in filters)}\n"
+        f"• **Posted between:** {date_range}\n"
         f"• **Target Channel:** {discord_channel.mention}"
+        f"{backfill_note}"
     )
 
 
@@ -283,14 +423,17 @@ async def list_rules(interaction: discord.Interaction):
         mode = "weekday mode" if r.get("by_weekday") else f"Next (#{idx + 1}/{len(templates)}): `{templates[idx]}`"
         when = f"send {r['send_time']} TN" if r.get("send_time") else "instant"
         held = f" | ⏳ {len(r['pending'])} held" if r.get("pending") else ""
-        lines.append(f"• `{r['id']}` | TG `{r['tg_channel_id']}` → <#{r['discord_channel_id']}> | {mode} | {when}{held}")
+        kw = f" | keywords: {', '.join(r['keywords'])}" if r.get("keywords") else ""
+        lines.append(f"• `{r['id']}` | TG `{r['tg_channel_id']}` → <#{r['discord_channel_id']}> | {mode} | {when}{kw}{held}")
 
     lines.append("\n**📎 File Relays:**")
     if not cfg["file_relays"]:
         lines.append("• None")
     for r in cfg["file_relays"]:
         target_ch = r.get("discord_channel_id") or r.get("file_channel_id")
-        lines.append(f"• `{r['id']}` | TG `{r['tg_channel_id']}` (`{r['file_filter']}`) → <#{target_ch}>")
+        rng = f" | {r.get('from_date') or 'any'} → {r.get('to_date') or 'no end'}" if (r.get("from_date") or r.get("to_date")) else ""
+        bf = " | ⏳ backfilling" if r.get("backfill_until_id") is not None and not r.get("backfill_done") else ""
+        lines.append(f"• `{r['id']}` | TG `{r['tg_channel_id']}` (`{r['file_filter']}`) → <#{target_ch}>{rng}{bf}")
 
     lines.append("\n**☀️ Daily Loops:**")
     if not cfg["daily_loops"]:
@@ -348,7 +491,7 @@ async def flush_pending_links():
             for item in pending:
                 if not (item["date"] < today or (item["date"] == today and hhmm >= send_time)):
                     continue
-                tpl, next_idx = pick_template(rule, templates, datetime.fromisoformat(item["date"]).date(), idx)
+                tpl, next_idx = pick_template(rule, templates, datetime.fromisoformat(item["date"]).date(), idx, item.get("dow"))
                 try:
                     await channel.send(tpl.replace("{link}", item["url"]))
                 except Exception as e:
@@ -438,12 +581,13 @@ async def process_message(message, username) -> None:
             text = message.raw_text or ""
 
             # --- ACTION 1: LINK RELAYS (ROTATING / WEEKDAY TEMPLATES, OPTIONAL SEND TIME) ---
-            urls = URL_REGEX.findall(text)
+            urls = extract_urls(message, text)
             if urls:
+                post_dow = day_from_text(text)
                 msg_dt = message.date.astimezone(TUNIS)
                 now_tn = datetime.now(TUNIS)
                 for rule in cfg["link_relays"]:
-                    if matches_telegram_chat(message.chat_id, username, rule["tg_channel_id"]):
+                    if matches_telegram_chat(message.chat_id, username, rule["tg_channel_id"]) and text_has_keyword(rule, text):
                         send_time = rule.get("send_time")
                         hold = bool(
                             send_time
@@ -452,7 +596,7 @@ async def process_message(message, username) -> None:
                         )
                         if hold:
                             pending_additions.setdefault(rule["id"], []).extend(
-                                {"k": short_id(), "url": u, "date": msg_dt.date().isoformat()} for u in urls
+                                {"k": short_id(), "url": u, "date": msg_dt.date().isoformat(), "dow": post_dow} for u in urls
                             )
                             continue
                         channel = bot.get_channel(rule["discord_channel_id"])
@@ -460,7 +604,7 @@ async def process_message(message, username) -> None:
                         if channel and templates:
                             idx = rule.get("current_index", 0)
                             for url in urls:
-                                tpl, next_idx = pick_template(rule, templates, msg_dt.date(), idx)
+                                tpl, next_idx = pick_template(rule, templates, msg_dt.date(), idx, post_dow)
                                 try:
                                     await channel.send(tpl.replace("{link}", url))
                                     idx = next_idx
@@ -468,35 +612,19 @@ async def process_message(message, username) -> None:
                                     print(f"[Link Relay Error] {rule['id']}: {e}")
                             index_updates[rule["id"]] = idx
 
-            # --- ACTION 2: FILE RELAYS (ORIGINAL FILENAME ONLY) ---
+            # --- ACTION 2: FILE RELAYS (ORIGINAL FILENAME, KEYWORD LIST, DATE RANGE) ---
             if message.file:
-                original_name = message.file.name
-                if not original_name:
-                    ext = message.file.ext or ""
-                    original_name = f"telegram_file{ext}"
-
+                original_name = file_display_name(message)
+                post_day = message.date.astimezone(TUNIS).date()
                 matching_rules = [
                     r for r in cfg["file_relays"]
                     if matches_telegram_chat(message.chat_id, username, r["tg_channel_id"])
-                    and (r["file_filter"] == "*" or r["file_filter"].lower() in original_name.lower())
+                    and file_name_matches(r, original_name)
+                    and in_date_range(r, post_day)
+                    and message.id > (r.get("backfill_until_id") or 0)  # older ones belong to the backfill
                 ]
-
                 if matching_rules:
-                    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-                    safe_name = os.path.basename(original_name)
-                    local_path = None
-                    try:
-                        local_path = await message.download_media(file=os.path.join(DOWNLOAD_DIR, f"{short_id()}_{safe_name}"))
-                        for rule in matching_rules:
-                            target_id = rule.get("discord_channel_id") or rule.get("file_channel_id")
-                            target_ch = bot.get_channel(target_id)
-                            if target_ch:
-                                await target_ch.send(file=discord.File(local_path, filename=original_name))
-                    except Exception as e:
-                        print(f"[File Relay Error]: {e}")
-                    finally:
-                        if local_path and os.path.exists(local_path):
-                            os.remove(local_path)
+                    await send_file(message, original_name, matching_rules)
 
         # Save progress by re-reading the latest config, so rules added via
         # slash commands while we were sending are never overwritten.
@@ -564,12 +692,76 @@ async def catch_up_once():
             print(f"[Catch-up] Processed {missed} message(s) from {configured_id}")
 
 
+BACKFILL_BATCH = 30
+
+
+async def backfill_file_rule(rule):
+    """Send matching files posted from from_date up to the message that was latest when
+    the rule was created. Runs in batches each catch-up cycle until done."""
+    entity = await resolve_channel(rule["tg_channel_id"])
+    until_id = rule.get("backfill_until_id") or 0
+    progress = rule.get("backfill_last_id") or 0
+    f_date = parse_date(rule.get("from_date") or "")
+    kwargs = {"reverse": True, "limit": BACKFILL_BATCH * 10}
+    if progress:
+        kwargs["min_id"] = progress
+    elif f_date:
+        start = datetime(f_date.year, f_date.month, f_date.day, tzinfo=TUNIS)
+        kwargs["offset_date"] = start.astimezone(timezone.utc)
+
+    sent, scanned, last_seen = 0, 0, progress
+    finished = True  # becomes False if we stop early for any reason
+    async for msg in tg_client.iter_messages(entity, **kwargs):
+        if msg.id > until_id:
+            break  # reached the part the live listener handles
+        scanned += 1
+        if msg.file and in_date_range(rule, msg.date.astimezone(TUNIS).date()):
+            name = file_display_name(msg)
+            if file_name_matches(rule, name):
+                if not await send_file(msg, name, [rule]):
+                    finished = False  # retry this message next cycle
+                    break
+                sent += 1
+        last_seen = msg.id
+        if sent >= BACKFILL_BATCH and msg.id < until_id:
+            finished = False  # batch full, continue next cycle
+            break
+    else:
+        if scanned >= kwargs["limit"] and last_seen < until_id:
+            finished = False  # scan limit reached, continue next cycle
+
+    def apply(c, rid=rule["id"], last_seen=last_seen, finished=finished):
+        for r in c["file_relays"]:
+            if r["id"] == rid:
+                r["backfill_last_id"] = last_seen
+                r["backfill_done"] = finished
+    cm.update_config(apply)
+    if sent:
+        print(f"[Backfill] {rule['id']}: sent {sent} file(s){' (done)' if finished else ''}")
+
+
+async def run_backfills():
+    cfg = cm.load_config()
+    if cm.is_globally_paused(cfg):
+        return
+    for rule in cfg["file_relays"]:
+        if rule.get("backfill_until_id") is not None and not rule.get("backfill_done"):
+            try:
+                await backfill_file_rule(rule)
+            except Exception as e:
+                print(f"[Backfill Error] {rule['id']}: {e}")
+
+
 async def catch_up_loop():
     while True:
         try:
             await catch_up_once()
         except Exception as e:
             print(f"[Catch-up Error] {e}")
+        try:
+            await run_backfills()
+        except Exception as e:
+            print(f"[Backfill Error] {e}")
         await asyncio.sleep(CATCHUP_EVERY_MINUTES * 60)
 
 
