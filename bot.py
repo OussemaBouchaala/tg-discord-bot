@@ -2,6 +2,7 @@ import os
 import re
 import uuid
 import asyncio
+from typing import Optional
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
@@ -354,6 +355,144 @@ async def add_file_relay(
         f"• 🔎 Checking today's earlier posts…"
     )
     asyncio.create_task(report_today_scan(interaction, rule["id"]))
+
+
+CLEAR_WORDS = {"-", "none", "off", "clear", "بدون"}
+
+
+@tree.command(name="edit_link_relay", description="Change some settings of an existing link relay (only the fields you fill in)")
+@app_commands.describe(
+    rule_id="ID of the link relay (see /list_rules)",
+    tg_channel_id="New Telegram channel ID or @username",
+    discord_channel="New Discord target channel",
+    templates="New texts separated by '|'",
+    send_time="New HH:MM Tunisia time, or 'off' to send instantly",
+    by_weekday="True = pick text by weekday (7 texts, Monday first); False = rotate",
+    keywords="New keywords separated by '|', or '-' to relay every post with a link"
+)
+async def edit_link_relay(
+    interaction: discord.Interaction,
+    rule_id: str,
+    tg_channel_id: Optional[str] = None,
+    discord_channel: Optional[discord.TextChannel] = None,
+    templates: Optional[str] = None,
+    send_time: Optional[str] = None,
+    by_weekday: Optional[bool] = None,
+    keywords: Optional[str] = None
+):
+    rid = rule_id.strip()
+    cfg = cm.load_config()
+    rule = next((r for r in cfg["link_relays"] if r["id"] == rid), None)
+    if rule is None:
+        await interaction.response.send_message(f"❌ No link relay with ID `{rid}`.", ephemeral=True)
+        return
+
+    changes = []
+    new_templates = rule.get("templates") or []
+    if templates is not None:
+        new_templates = parse_templates(templates)
+        if not new_templates:
+            await interaction.response.send_message("❌ templates is empty.", ephemeral=True)
+            return
+    new_weekday = rule.get("by_weekday", False) if by_weekday is None else by_weekday
+    if new_weekday and len(new_templates) != 7:
+        await interaction.response.send_message(
+            f"❌ Weekday mode needs exactly 7 texts (Monday first); this rule would have {len(new_templates)}.",
+            ephemeral=True)
+        return
+    new_send_time = rule.get("send_time")
+    if send_time is not None:
+        if send_time.strip().lower() in CLEAR_WORDS:
+            new_send_time = None
+        else:
+            new_send_time = parse_send_time(send_time)
+            if not new_send_time:
+                await interaction.response.send_message("❌ send_time must look like `21:00`, or `off`.", ephemeral=True)
+                return
+
+    if tg_channel_id is not None:
+        rule["tg_channel_id"] = tg_channel_id.strip()
+        changes.append(f"Telegram source → `{rule['tg_channel_id']}`")
+    if discord_channel is not None:
+        rule["discord_channel_id"] = discord_channel.id
+        changes.append(f"Discord target → {discord_channel.mention}")
+    if templates is not None:
+        rule["templates"] = new_templates
+        rule["current_index"] = 0
+        changes.append(f"Templates → {len(new_templates)} texts")
+    if by_weekday is not None:
+        rule["by_weekday"] = bool(by_weekday)
+        changes.append("Labels → by weekday" if by_weekday else "Labels → rotation")
+    if send_time is not None:
+        rule["send_time"] = new_send_time
+        changes.append(f"Send time → `{new_send_time}` Tunisia time" if new_send_time else "Send time → instantly")
+    if keywords is not None:
+        rule["keywords"] = [] if keywords.strip().lower() in CLEAR_WORDS else split_list(keywords)
+        changes.append("Keywords → " + (", ".join(f"`{k}`" for k in rule["keywords"]) or "none (every post with a link)"))
+
+    if not changes:
+        await interaction.response.send_message("ℹ️ Nothing to change: fill in at least one field.", ephemeral=True)
+        return
+    cm.save_config(cfg)
+    await interaction.response.send_message(f"✏️ **Link relay `{rid}` updated**\n• " + "\n• ".join(changes))
+
+
+@tree.command(name="edit_file_relay", description="Change some settings of an existing file relay (only the fields you fill in)")
+@app_commands.describe(
+    rule_id="ID of the file relay (see /list_rules)",
+    tg_channel_id="New Telegram channel ID or @username",
+    file_filter="New filename keywords separated by '|', or '*' for all files",
+    discord_channel="New Discord target channel",
+    days="New weekly days, e.g. 'الأحد-الخميس', or '-' for every day"
+)
+async def edit_file_relay(
+    interaction: discord.Interaction,
+    rule_id: str,
+    tg_channel_id: Optional[str] = None,
+    file_filter: Optional[str] = None,
+    discord_channel: Optional[discord.TextChannel] = None,
+    days: Optional[str] = None
+):
+    rid = rule_id.strip()
+    cfg = cm.load_config()
+    rule = next((r for r in cfg["file_relays"] if r["id"] == rid), None)
+    if rule is None:
+        await interaction.response.send_message(f"❌ No file relay with ID `{rid}`.", ephemeral=True)
+        return
+
+    new_days = rule.get("days")
+    if days is not None:
+        if days.strip().lower() in CLEAR_WORDS:
+            new_days = None
+        else:
+            try:
+                new_days = parse_days(days)
+            except ValueError as bad:
+                await interaction.response.send_message(
+                    f"❌ Unknown day `{bad}`. Use Arabic or English day names, e.g. `الأحد-الخميس`.", ephemeral=True)
+                return
+
+    changes = []
+    if tg_channel_id is not None:
+        rule["tg_channel_id"] = tg_channel_id.strip()
+        changes.append(f"Telegram source → `{rule['tg_channel_id']}`")
+    if file_filter is not None:
+        filters = split_list(file_filter) or ["*"]
+        rule["file_filters"] = filters
+        rule["file_filter"] = " | ".join(filters)
+        changes.append("File names containing → " + ", ".join(f"`{f}`" for f in filters))
+    if discord_channel is not None:
+        rule["discord_channel_id"] = discord_channel.id
+        changes.append(f"Target channel → {discord_channel.mention}")
+    if days is not None:
+        rule["days"] = new_days
+        changes.append(f"Days → {days_label(new_days)}")
+
+    if not changes:
+        await interaction.response.send_message("ℹ️ Nothing to change: fill in at least one field.", ephemeral=True)
+        return
+    cm.save_config(cfg)
+    await interaction.response.send_message(f"✏️ **File relay `{rid}` updated**\n• " + "\n• ".join(changes))
 
 
 @tree.command(name="check_today", description="Re-check today's earlier Telegram posts for one rule and send what matches")
