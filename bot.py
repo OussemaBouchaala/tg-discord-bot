@@ -122,6 +122,55 @@ def file_name_matches(rule, name: str) -> bool:
     return any(f == "*" or f.lower() in low for f in filters)
 
 
+AR_DAYS = ["الإثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
+EN_DAYS = {"mon": 0, "monday": 0, "tue": 1, "tuesday": 1, "wed": 2, "wednesday": 2, "thu": 3, "thursday": 3,
+           "fri": 4, "friday": 4, "sat": 5, "saturday": 5, "sun": 6, "sunday": 6}
+
+
+def day_index(name: str):
+    name = name.strip().lower()
+    if name in EN_DAYS:
+        return EN_DAYS[name]
+    for ar, idx in DAY_NAMES.items():
+        if name == ar or name == ar[2:]:  # with or without "ال"
+            return idx
+    return None
+
+
+def parse_days(raw: str):
+    """'الأحد-الخميس' (range, wraps around the week) or 'الأحد | الثلاثاء' (list) -> sorted weekday
+    numbers (Monday=0). Returns None for empty input, or raises ValueError."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    range_parts = re.split(r"\s*(?:-|–|—|إلى|الى|to)\s*", raw)
+    if "|" not in raw and len(range_parts) == 2:
+        a, b = day_index(range_parts[0]), day_index(range_parts[1])
+        if a is None or b is None:
+            raise ValueError(raw)
+        days, d = [a], a
+        while d != b:
+            d = (d + 1) % 7
+            days.append(d)
+        return sorted(days)
+    days = []
+    for part in split_list(raw.replace(",", "|").replace("،", "|")):
+        idx = day_index(part)
+        if idx is None:
+            raise ValueError(part)
+        days.append(idx)
+    return sorted(set(days))
+
+
+def in_days(rule, day) -> bool:
+    days = rule.get("days")
+    return not days or day.weekday() in days
+
+
+def days_label(days) -> str:
+    return "، ".join(AR_DAYS[d] for d in sorted(days, key=lambda x: (x + 1) % 7)) if days else "every day"
+
+
 def parse_date(raw: str):
     try:
         return datetime.strptime(raw.strip(), "%Y-%m-%d").date()
@@ -268,6 +317,7 @@ async def add_link_relay(
     tg_channel_id="Telegram channel ID (e.g. -1001234567890) or @username",
     file_filter="Filename keywords/extensions separated by '|' (e.g. 'الدرس | .pdf'), or '*' for all files",
     discord_channel="Discord channel where the files will be uploaded",
+    days="Optional weekly days, e.g. 'الأحد-الخميس' (range) or 'الأحد | الثلاثاء'. Repeats every week",
     from_date="Optional YYYY-MM-DD: also send matching files posted since this day (past days are backfilled)",
     to_date="Optional YYYY-MM-DD: stop relaying files posted after this day"
 )
@@ -276,10 +326,17 @@ async def add_file_relay(
     tg_channel_id: str,
     file_filter: str,
     discord_channel: discord.TextChannel,
+    days: str = "",
     from_date: str = "",
     to_date: str = ""
 ):
     filters = split_list(file_filter) or ["*"]
+    try:
+        day_list = parse_days(days)
+    except ValueError as bad:
+        await interaction.response.send_message(
+            f"❌ Unknown day `{bad}`. Use Arabic or English day names, e.g. `الأحد-الخميس`.", ephemeral=True)
+        return
     f_date = parse_date(from_date) if from_date.strip() else None
     t_date = parse_date(to_date) if to_date.strip() else None
     if (from_date.strip() and not f_date) or (to_date.strip() and not t_date):
@@ -296,6 +353,7 @@ async def add_file_relay(
         "file_filter": " | ".join(filters),
         "file_filters": filters,
         "discord_channel_id": discord_channel.id,
+        "days": day_list,
         "from_date": f_date.isoformat() if f_date else None,
         "to_date": t_date.isoformat() if t_date else None,
     }
@@ -324,6 +382,7 @@ async def add_file_relay(
         f"✅ **File Relay Added** (ID: `{rule['id']}`)\n"
         f"• **Telegram Source:** `{rule['tg_channel_id']}`\n"
         f"• **File names containing:** {', '.join('`' + f + '`' for f in filters)}\n"
+        f"• **Days (every week):** {days_label(day_list)}\n"
         f"• **Posted between:** {date_range}\n"
         f"• **Target Channel:** {discord_channel.mention}"
         f"{backfill_note}"
@@ -432,8 +491,9 @@ async def list_rules(interaction: discord.Interaction):
     for r in cfg["file_relays"]:
         target_ch = r.get("discord_channel_id") or r.get("file_channel_id")
         rng = f" | {r.get('from_date') or 'any'} → {r.get('to_date') or 'no end'}" if (r.get("from_date") or r.get("to_date")) else ""
+        dl = f" | {days_label(r['days'])}" if r.get("days") else ""
         bf = " | ⏳ backfilling" if r.get("backfill_until_id") is not None and not r.get("backfill_done") else ""
-        lines.append(f"• `{r['id']}` | TG `{r['tg_channel_id']}` (`{r['file_filter']}`) → <#{target_ch}>{rng}{bf}")
+        lines.append(f"• `{r['id']}` | TG `{r['tg_channel_id']}` (`{r['file_filter']}`) → <#{target_ch}>{dl}{rng}{bf}")
 
     lines.append("\n**☀️ Daily Loops:**")
     if not cfg["daily_loops"]:
@@ -621,6 +681,7 @@ async def process_message(message, username) -> None:
                     if matches_telegram_chat(message.chat_id, username, r["tg_channel_id"])
                     and file_name_matches(r, original_name)
                     and in_date_range(r, post_day)
+                    and in_days(r, post_day)
                     and message.id > (r.get("backfill_until_id") or 0)  # older ones belong to the backfill
                 ]
                 if matching_rules:
@@ -715,7 +776,8 @@ async def backfill_file_rule(rule):
         if msg.id > until_id:
             break  # reached the part the live listener handles
         scanned += 1
-        if msg.file and in_date_range(rule, msg.date.astimezone(TUNIS).date()):
+        msg_day = msg.date.astimezone(TUNIS).date()
+        if msg.file and in_date_range(rule, msg_day) and in_days(rule, msg_day):
             name = file_display_name(msg)
             if file_name_matches(rule, name):
                 if not await send_file(msg, name, [rule]):
