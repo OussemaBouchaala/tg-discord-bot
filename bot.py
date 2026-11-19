@@ -171,19 +171,6 @@ def days_label(days) -> str:
     return "، ".join(AR_DAYS[d] for d in sorted(days, key=lambda x: (x + 1) % 7)) if days else "every day"
 
 
-def parse_date(raw: str):
-    try:
-        return datetime.strptime(raw.strip(), "%Y-%m-%d").date()
-    except (ValueError, AttributeError):
-        return None
-
-
-def in_date_range(rule, day) -> bool:
-    """day = Tunisia date of the Telegram post. Empty from/to = no limit on that side."""
-    f, t = parse_date(rule.get("from_date") or ""), parse_date(rule.get("to_date") or "")
-    return (f is None or day >= f) and (t is None or day <= t)
-
-
 def file_display_name(message) -> str:
     name = message.file.name
     if not name:
@@ -317,18 +304,14 @@ async def add_link_relay(
     tg_channel_id="Telegram channel ID (e.g. -1001234567890) or @username",
     file_filter="Filename keywords/extensions separated by '|' (e.g. 'الدرس | .pdf'), or '*' for all files",
     discord_channel="Discord channel where the files will be uploaded",
-    days="Optional weekly days, e.g. 'الأحد-الخميس' (range) or 'الأحد | الثلاثاء'. Repeats every week",
-    from_date="Optional YYYY-MM-DD: also send matching files posted since this day (past days are backfilled)",
-    to_date="Optional YYYY-MM-DD: stop relaying files posted after this day"
+    days="Optional weekly days, e.g. 'الأحد-الخميس' (range) or 'الأحد | الثلاثاء'. Repeats every week"
 )
 async def add_file_relay(
     interaction: discord.Interaction,
     tg_channel_id: str,
     file_filter: str,
     discord_channel: discord.TextChannel,
-    days: str = "",
-    from_date: str = "",
-    to_date: str = ""
+    days: str = ""
 ):
     filters = split_list(file_filter) or ["*"]
     try:
@@ -337,16 +320,8 @@ async def add_file_relay(
         await interaction.response.send_message(
             f"❌ Unknown day `{bad}`. Use Arabic or English day names, e.g. `الأحد-الخميس`.", ephemeral=True)
         return
-    f_date = parse_date(from_date) if from_date.strip() else None
-    t_date = parse_date(to_date) if to_date.strip() else None
-    if (from_date.strip() and not f_date) or (to_date.strip() and not t_date):
-        await interaction.response.send_message("❌ Dates must look like `2026-11-19` (YYYY-MM-DD).", ephemeral=True)
-        return
-    if f_date and t_date and t_date < f_date:
-        await interaction.response.send_message("❌ to_date is before from_date.", ephemeral=True)
-        return
 
-    await interaction.response.defer()  # resolving the channel can take a few seconds
+    cfg = cm.load_config()
     rule = {
         "id": short_id(),
         "tg_channel_id": tg_channel_id.strip(),
@@ -354,38 +329,15 @@ async def add_file_relay(
         "file_filters": filters,
         "discord_channel_id": discord_channel.id,
         "days": day_list,
-        "from_date": f_date.isoformat() if f_date else None,
-        "to_date": t_date.isoformat() if t_date else None,
     }
-    backfill_note = ""
-    today_tn = datetime.now(TUNIS).date()
-    if f_date and f_date <= today_tn:
-        # Messages up to the channel's current latest one are handled by the backfill;
-        # newer ones by the live listener / catch-up. That split avoids duplicates.
-        try:
-            entity = await resolve_channel(rule["tg_channel_id"])
-            latest = await tg_client.get_messages(entity, limit=1)
-            rule["backfill_until_id"] = latest[0].id if latest else 0
-            rule["backfill_last_id"] = 0
-            rule["backfill_done"] = False
-            backfill_note = f"\n• **Backfill:** matching files posted since `{rule['from_date']}` will be sent within a few minutes"
-        except Exception as e:
-            await interaction.followup.send(f"❌ Can't reach Telegram channel `{rule['tg_channel_id']}`: {e}")
-            return
-
-    cfg = cm.load_config()
     cfg["file_relays"].append(rule)
     cm.save_config(cfg)
-    date_range = (f"`{rule['from_date'] or 'any'}` → `{rule['to_date'] or 'no end'}`"
-                  if (f_date or t_date) else "no limit")
-    await interaction.followup.send(
+    await interaction.response.send_message(
         f"✅ **File Relay Added** (ID: `{rule['id']}`)\n"
         f"• **Telegram Source:** `{rule['tg_channel_id']}`\n"
         f"• **File names containing:** {', '.join('`' + f + '`' for f in filters)}\n"
         f"• **Days (every week):** {days_label(day_list)}\n"
-        f"• **Posted between:** {date_range}\n"
         f"• **Target Channel:** {discord_channel.mention}"
-        f"{backfill_note}"
     )
 
 
@@ -490,10 +442,8 @@ async def list_rules(interaction: discord.Interaction):
         lines.append("• None")
     for r in cfg["file_relays"]:
         target_ch = r.get("discord_channel_id") or r.get("file_channel_id")
-        rng = f" | {r.get('from_date') or 'any'} → {r.get('to_date') or 'no end'}" if (r.get("from_date") or r.get("to_date")) else ""
         dl = f" | {days_label(r['days'])}" if r.get("days") else ""
-        bf = " | ⏳ backfilling" if r.get("backfill_until_id") is not None and not r.get("backfill_done") else ""
-        lines.append(f"• `{r['id']}` | TG `{r['tg_channel_id']}` (`{r['file_filter']}`) → <#{target_ch}>{dl}{rng}{bf}")
+        lines.append(f"• `{r['id']}` | TG `{r['tg_channel_id']}` (`{r['file_filter']}`) → <#{target_ch}>{dl}")
 
     lines.append("\n**☀️ Daily Loops:**")
     if not cfg["daily_loops"]:
@@ -672,7 +622,7 @@ async def process_message(message, username) -> None:
                                     print(f"[Link Relay Error] {rule['id']}: {e}")
                             index_updates[rule["id"]] = idx
 
-            # --- ACTION 2: FILE RELAYS (ORIGINAL FILENAME, KEYWORD LIST, DATE RANGE) ---
+            # --- ACTION 2: FILE RELAYS (ORIGINAL FILENAME, KEYWORD LIST, WEEKLY DAYS) ---
             if message.file:
                 original_name = file_display_name(message)
                 post_day = message.date.astimezone(TUNIS).date()
@@ -680,9 +630,7 @@ async def process_message(message, username) -> None:
                     r for r in cfg["file_relays"]
                     if matches_telegram_chat(message.chat_id, username, r["tg_channel_id"])
                     and file_name_matches(r, original_name)
-                    and in_date_range(r, post_day)
                     and in_days(r, post_day)
-                    and message.id > (r.get("backfill_until_id") or 0)  # older ones belong to the backfill
                 ]
                 if matching_rules:
                     await send_file(message, original_name, matching_rules)
@@ -753,77 +701,12 @@ async def catch_up_once():
             print(f"[Catch-up] Processed {missed} message(s) from {configured_id}")
 
 
-BACKFILL_BATCH = 30
-
-
-async def backfill_file_rule(rule):
-    """Send matching files posted from from_date up to the message that was latest when
-    the rule was created. Runs in batches each catch-up cycle until done."""
-    entity = await resolve_channel(rule["tg_channel_id"])
-    until_id = rule.get("backfill_until_id") or 0
-    progress = rule.get("backfill_last_id") or 0
-    f_date = parse_date(rule.get("from_date") or "")
-    kwargs = {"reverse": True, "limit": BACKFILL_BATCH * 10}
-    if progress:
-        kwargs["min_id"] = progress
-    elif f_date:
-        start = datetime(f_date.year, f_date.month, f_date.day, tzinfo=TUNIS)
-        kwargs["offset_date"] = start.astimezone(timezone.utc)
-
-    sent, scanned, last_seen = 0, 0, progress
-    finished = True  # becomes False if we stop early for any reason
-    async for msg in tg_client.iter_messages(entity, **kwargs):
-        if msg.id > until_id:
-            break  # reached the part the live listener handles
-        scanned += 1
-        msg_day = msg.date.astimezone(TUNIS).date()
-        if msg.file and in_date_range(rule, msg_day) and in_days(rule, msg_day):
-            name = file_display_name(msg)
-            if file_name_matches(rule, name):
-                if not await send_file(msg, name, [rule]):
-                    finished = False  # retry this message next cycle
-                    break
-                sent += 1
-        last_seen = msg.id
-        if sent >= BACKFILL_BATCH and msg.id < until_id:
-            finished = False  # batch full, continue next cycle
-            break
-    else:
-        if scanned >= kwargs["limit"] and last_seen < until_id:
-            finished = False  # scan limit reached, continue next cycle
-
-    def apply(c, rid=rule["id"], last_seen=last_seen, finished=finished):
-        for r in c["file_relays"]:
-            if r["id"] == rid:
-                r["backfill_last_id"] = last_seen
-                r["backfill_done"] = finished
-    cm.update_config(apply)
-    if sent:
-        print(f"[Backfill] {rule['id']}: sent {sent} file(s){' (done)' if finished else ''}")
-
-
-async def run_backfills():
-    cfg = cm.load_config()
-    if cm.is_globally_paused(cfg):
-        return
-    for rule in cfg["file_relays"]:
-        if rule.get("backfill_until_id") is not None and not rule.get("backfill_done"):
-            try:
-                await backfill_file_rule(rule)
-            except Exception as e:
-                print(f"[Backfill Error] {rule['id']}: {e}")
-
-
 async def catch_up_loop():
     while True:
         try:
             await catch_up_once()
         except Exception as e:
             print(f"[Catch-up Error] {e}")
-        try:
-            await run_backfills()
-        except Exception as e:
-            print(f"[Backfill Error] {e}")
         await asyncio.sleep(CATCHUP_EVERY_MINUTES * 60)
 
 
