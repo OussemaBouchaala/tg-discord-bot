@@ -504,31 +504,41 @@ async def check_today(interaction: discord.Interaction, rule_id: str):
 # ==========================================
 # SLASH COMMANDS: ACTION 3 (DAILY LOOP)
 # ==========================================
-@tree.command(name="add_daily_loop", description="Action 3: Send a rotating list of formatted messages daily in a channel")
+@tree.command(name="add_daily_loop", description="Action 3: Send a rotating list of messages daily in a channel")
 @app_commands.describe(
     discord_channel="Discord channel for the daily message",
-    hour_utc="Hour of day in UTC (0-23). Note: Tunisia (CET) is UTC+1",
-    minute_utc="Minute of hour (0-59)",
-    messages="Messages separated by '|' (e.g. 'Day 1 msg | Day 2 msg | Day 3 msg')"
+    send_time="Time in Tunisia time, HH:MM (e.g. 09:00)",
+    messages="Messages separated by '|' (e.g. 'Day 1 msg | Day 2 msg | Day 3 msg')",
+    days="Optional weekly days, e.g. 'الأحد-الخميس'. Empty = every day"
 )
 async def add_daily_loop(
     interaction: discord.Interaction,
     discord_channel: discord.TextChannel,
-    hour_utc: app_commands.Range[int, 0, 23],
-    minute_utc: app_commands.Range[int, 0, 59],
-    messages: str
+    send_time: str,
+    messages: str,
+    days: str = ""
 ):
     msg_list = [m.strip() for m in messages.split("|") if m.strip()]
     if not msg_list:
         await interaction.response.send_message("❌ Please provide at least one message.", ephemeral=True)
+        return
+    send_time_norm = parse_send_time(send_time)
+    if not send_time_norm:
+        await interaction.response.send_message("❌ send_time must look like `09:00` (24h, Tunisia time).", ephemeral=True)
+        return
+    try:
+        day_list = parse_days(days)
+    except ValueError as bad:
+        await interaction.response.send_message(
+            f"❌ Unknown day `{bad}`. Use Arabic or English day names, e.g. `الأحد-الخميس`.", ephemeral=True)
         return
 
     cfg = cm.load_config()
     loop_rule = {
         "id": short_id(),
         "discord_channel_id": discord_channel.id,
-        "hour_utc": hour_utc,
-        "minute_utc": minute_utc,
+        "send_time": send_time_norm,
+        "days": day_list,
         "messages": msg_list,
         "current_index": 0,
         "last_sent_date": None,
@@ -539,7 +549,8 @@ async def add_daily_loop(
     await interaction.response.send_message(
         f"✅ **Daily Message Loop Added** (ID: `{loop_rule['id']}`)\n"
         f"• **Channel:** {discord_channel.mention}\n"
-        f"• **Schedule:** `{hour_utc:02d}:{minute_utc:02d} UTC` daily\n"
+        f"• **Time:** `{send_time_norm}` Tunisia time\n"
+        f"• **Days (every week):** {days_label(day_list)}\n"
         f"• **Messages Loaded:** {len(msg_list)} (cycles 1 → {len(msg_list)} → 1)"
     )
 
@@ -610,8 +621,10 @@ async def list_rules(interaction: discord.Interaction):
         lines.append("• None")
     for l in cfg["daily_loops"]:
         status = f"⏸️ paused until {l['paused_until'][:10]}" if cm.is_timestamp_paused(l.get("paused_until")) else "▶️ active"
+        h, m = loop_time_tn(l)
+        dl = f" | {days_label(l['days'])}" if l.get("days") else ""
         lines.append(
-            f"• `{l['id']}` | <#{l['discord_channel_id']}> at `{l['hour_utc']:02d}:{l['minute_utc']:02d} UTC` "
+            f"• `{l['id']}` | <#{l['discord_channel_id']}> at `{h:02d}:{m:02d}` TN{dl} "
             f"| Next: #{l['current_index'] + 1}/{len(l['messages'])} | {status}"
         )
 
@@ -636,6 +649,14 @@ async def remove_rule(interaction: discord.Interaction, rule_id: str):
 # BACKGROUND SCHEDULER: DAILY LOOPS
 # ==========================================
 DAILY_CATCHUP_WINDOW = timedelta(hours=6)
+
+
+def loop_time_tn(loop):
+    """(hour, minute) in Tunisia time. Older loops stored hour_utc/minute_utc."""
+    if loop.get("send_time"):
+        h, m = loop["send_time"].split(":")
+        return int(h), int(m)
+    return (loop.get("hour_utc", 0) + 1) % 24, loop.get("minute_utc", 0)
 
 
 async def flush_pending_links():
@@ -688,17 +709,20 @@ async def daily_loop_scheduler():
     if cm.is_globally_paused(cfg):
         return
 
-    now_utc = datetime.now(timezone.utc)
-    today_str = now_utc.strftime("%Y-%m-%d")
+    now_tn = datetime.now(TUNIS)
+    today_str = now_tn.strftime("%Y-%m-%d")
 
     for loop in cfg["daily_loops"]:
         if cm.is_timestamp_paused(loop.get("paused_until")):
             continue
         if loop.get("last_sent_date") == today_str:
             continue
-        scheduled = now_utc.replace(hour=loop["hour_utc"], minute=loop["minute_utc"], second=0, microsecond=0)
+        if not in_days(loop, now_tn.date()):
+            continue
+        h, m = loop_time_tn(loop)
+        scheduled = now_tn.replace(hour=h, minute=m, second=0, microsecond=0)
         # Send at the scheduled minute, or late (within 6h) if the bot was asleep/restarting then.
-        if not (scheduled <= now_utc < scheduled + DAILY_CATCHUP_WINDOW):
+        if not (scheduled <= now_tn < scheduled + DAILY_CATCHUP_WINDOW):
             continue
         channel = bot.get_channel(loop["discord_channel_id"])
         messages = loop.get("messages", [])
