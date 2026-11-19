@@ -1,0 +1,5 @@
+discord.py>=2.3,<3
+telethon>=1.36,<2
+python-dotenv>=1.0
+requests>=2.31
+aiohttp>=3.9
