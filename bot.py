@@ -199,6 +199,15 @@ async def send_file(message, original_name, rules) -> bool:
     return ok
 
 
+def render_template(tpl: str, url: str) -> str:
+    """Text on the first line, link on its own line. '\\n' typed in a template also becomes a new line."""
+    tpl = tpl.replace("\\n", "\n")
+    if tpl.rstrip().endswith("{link}"):
+        text = tpl.rstrip()[: -len("{link}")].rstrip()
+        return f"{text}\n{url}" if text else url
+    return tpl.replace("{link}", url)
+
+
 def pick_template(rule, templates, msg_date, idx, dow=None):
     """Return (template, next_idx). Weekday mode: Monday-first list, picked by the
     weekday named in the post (if any), else by the post's own Tunisia date.
@@ -513,7 +522,7 @@ async def flush_pending_links():
                     continue
                 tpl, next_idx = pick_template(rule, templates, datetime.fromisoformat(item["date"]).date(), idx, item.get("dow"))
                 try:
-                    await channel.send(tpl.replace("{link}", item["url"]))
+                    await channel.send(render_template(tpl, item["url"]))
                 except Exception as e:
                     print(f"[Pending Send Error] {rule['id']}: {e}")
                     break  # keep order: retry next minute
@@ -626,7 +635,7 @@ async def process_message(message, username) -> None:
                             for url in urls:
                                 tpl, next_idx = pick_template(rule, templates, msg_dt.date(), idx, post_dow)
                                 try:
-                                    await channel.send(tpl.replace("{link}", url))
+                                    await channel.send(render_template(tpl, url))
                                     idx = next_idx
                                 except Exception as e:
                                     print(f"[Link Relay Error] {rule['id']}: {e}")
@@ -768,7 +777,7 @@ async def scan_today_for_rule(rule_id: str) -> str:
             templates = rule.get("templates") or ["{link}"]
             for u in urls:
                 tpl, idx = pick_template(rule, templates, msg_day, idx, dow)
-                await channel.send(tpl.replace("{link}", u))
+                await channel.send(render_template(tpl, u))
                 sent += 1
         else:
             if msg.file and in_days(rule, msg_day):
