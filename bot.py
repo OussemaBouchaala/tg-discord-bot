@@ -44,13 +44,37 @@ tree = app_commands.CommandTree(bot)
 
 try:
     _tg_session = StringSession(TG_SESSION_STRING)
-except ValueError:
+except Exception:
     raise SystemExit("❌ TG_SESSION_STRING is not a valid Telethon session string (check for missing characters or quotes).")
 tg_client = TelegramClient(_tg_session, TG_API_ID, TG_API_HASH)
 
 
 def short_id() -> str:
     return uuid.uuid4().hex[:6]
+
+
+TUNIS = timezone(timedelta(hours=1))  # Tunisia is UTC+1 all year (no DST)
+
+
+def parse_send_time(raw: str):
+    """'21:00' -> '21:00' (zero-padded), or None if invalid/empty."""
+    raw = (raw or "").strip()
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", raw)
+    if not m:
+        return None
+    h, mi = int(m.group(1)), int(m.group(2))
+    if h > 23 or mi > 59:
+        return None
+    return f"{h:02d}:{mi:02d}"
+
+
+def pick_template(rule, templates, msg_date, idx):
+    """Return (template, next_idx). Weekday mode: Monday-first list picked by the
+    link's own Tunisia date. Otherwise plain rotation."""
+    if rule.get("by_weekday") and len(templates) == 7:
+        return templates[msg_date.weekday()], idx
+    idx = idx % len(templates)
+    return templates[idx], (idx + 1) % len(templates)
 
 
 def parse_templates(raw_templates: str) -> list[str]:
@@ -83,17 +107,29 @@ def matches_telegram_chat(chat_id, username, configured_id: str) -> bool:
 @app_commands.describe(
     tg_channel_id="Telegram channel ID (e.g. -1001234567890) or @username",
     discord_channel="Target Discord channel where formatted links will be sent",
-    templates="Rotating texts separated by '|' (e.g. 'استمارة يوم الإثنين {link} | استمارة يوم الثلاثاء {link}')"
+    templates="Texts separated by '|' (e.g. 'استمارة يوم الإثنين {link} | استمارة يوم الثلاثاء {link}')",
+    send_time="Optional HH:MM in Tunisia time (e.g. 21:00). Earlier links are held until then; later ones go out instantly",
+    by_weekday="Pick the text by the link's weekday (needs exactly 7 texts, Monday first) instead of rotating"
 )
 async def add_link_relay(
     interaction: discord.Interaction,
     tg_channel_id: str,
     discord_channel: discord.TextChannel,
-    templates: str
+    templates: str,
+    send_time: str = "",
+    by_weekday: bool = False
 ):
     template_list = parse_templates(templates)
     if not template_list:
         await interaction.response.send_message("❌ Please provide at least one text template.", ephemeral=True)
+        return
+    send_time_norm = parse_send_time(send_time) if send_time.strip() else None
+    if send_time.strip() and not send_time_norm:
+        await interaction.response.send_message("❌ send_time must look like `21:00` (24h, Tunisia time).", ephemeral=True)
+        return
+    if by_weekday and len(template_list) != 7:
+        await interaction.response.send_message(
+            f"❌ by_weekday needs exactly 7 texts (Monday first); you gave {len(template_list)}.", ephemeral=True)
         return
 
     cfg = cm.load_config()
@@ -102,7 +138,10 @@ async def add_link_relay(
         "tg_channel_id": tg_channel_id.strip(),
         "discord_channel_id": discord_channel.id,
         "templates": template_list,
-        "current_index": 0
+        "current_index": 0,
+        "send_time": send_time_norm,
+        "by_weekday": bool(by_weekday),
+        "pending": []
     }
     cfg["link_relays"].append(rule)
     cm.save_config(cfg)
@@ -110,8 +149,12 @@ async def add_link_relay(
         f"✅ **Rotating Link Relay Added** (ID: `{rule['id']}`)\n"
         f"• **Telegram Source:** `{rule['tg_channel_id']}`\n"
         f"• **Discord Target:** {discord_channel.mention}\n"
-        f"• **Templates Loaded:** {len(template_list)} (cycles 1 → {len(template_list)} → 1)\n"
-        f"• **Next Template (#1):** `{template_list[0]}`"
+        f"• **Templates Loaded:** {len(template_list)} "
+        + ("(chosen by the link's weekday, Monday first)" if by_weekday else f"(cycles 1 → {len(template_list)} → 1)")
+        + "\n"
+        + (f"• **Send time:** `{send_time_norm}` Tunisia time (earlier links are held until then, later ones go out instantly)\n"
+           if send_time_norm else "• **Send time:** instantly\n")
+        + f"• **First Template:** `{template_list[0]}`"
     )
 
 
@@ -237,10 +280,10 @@ async def list_rules(interaction: discord.Interaction):
     for r in cfg["link_relays"]:
         templates = r.get("templates") or [r.get("template", "{link}")]
         idx = r.get("current_index", 0) % len(templates)
-        lines.append(
-            f"• `{r['id']}` | TG `{r['tg_channel_id']}` → <#{r['discord_channel_id']}> "
-            f"| Next (#{idx + 1}/{len(templates)}): `{templates[idx]}`"
-        )
+        mode = "weekday mode" if r.get("by_weekday") else f"Next (#{idx + 1}/{len(templates)}): `{templates[idx]}`"
+        when = f"send {r['send_time']} TN" if r.get("send_time") else "instant"
+        held = f" | ⏳ {len(r['pending'])} held" if r.get("pending") else ""
+        lines.append(f"• `{r['id']}` | TG `{r['tg_channel_id']}` → <#{r['discord_channel_id']}> | {mode} | {when}{held}")
 
     lines.append("\n**📎 File Relays:**")
     if not cfg["file_relays"]:
@@ -282,8 +325,52 @@ async def remove_rule(interaction: discord.Interaction, rule_id: str):
 DAILY_CATCHUP_WINDOW = timedelta(hours=6)
 
 
+async def flush_pending_links():
+    """Send held links once their send time has come (or their day has passed)."""
+    async with tg_lock:
+        cfg = cm.load_config()
+        if cm.is_globally_paused(cfg):
+            return
+        now_tn = datetime.now(TUNIS)
+        today = now_tn.date().isoformat()
+        hhmm = now_tn.strftime("%H:%M")
+        for rule in cfg["link_relays"]:
+            pending = rule.get("pending") or []
+            if not pending:
+                continue
+            send_time = rule.get("send_time") or "00:00"
+            channel = bot.get_channel(rule["discord_channel_id"])
+            templates = rule.get("templates") or [rule.get("template", "{link}")]
+            if not channel or not templates:
+                continue
+            idx = rule.get("current_index", 0)
+            sent_keys = []
+            for item in pending:
+                if not (item["date"] < today or (item["date"] == today and hhmm >= send_time)):
+                    continue
+                tpl, next_idx = pick_template(rule, templates, datetime.fromisoformat(item["date"]).date(), idx)
+                try:
+                    await channel.send(tpl.replace("{link}", item["url"]))
+                except Exception as e:
+                    print(f"[Pending Send Error] {rule['id']}: {e}")
+                    break  # keep order: retry next minute
+                idx = next_idx
+                sent_keys.append(item["k"])
+            if sent_keys:
+                def apply(c, rid=rule["id"], keys=set(sent_keys), new_idx=idx):
+                    for r in c["link_relays"]:
+                        if r["id"] == rid:
+                            r["pending"] = [p for p in r.get("pending", []) if p["k"] not in keys]
+                            r["current_index"] = new_idx
+                cm.update_config(apply)
+
+
 @tasks.loop(minutes=1)
 async def daily_loop_scheduler():
+    try:
+        await flush_pending_links()
+    except Exception as e:
+        print(f"[Pending Flush Error] {e}")
     cfg = cm.load_config()
     if cm.is_globally_paused(cfg):
         return
@@ -346,26 +433,40 @@ async def process_message(message, username) -> None:
             return  # already handled
 
         index_updates = {}
+        pending_additions = {}
         if not cm.is_globally_paused(cfg):
             text = message.raw_text or ""
 
-            # --- ACTION 1: LINK RELAYS (WITH ROTATING TEMPLATES) ---
+            # --- ACTION 1: LINK RELAYS (ROTATING / WEEKDAY TEMPLATES, OPTIONAL SEND TIME) ---
             urls = URL_REGEX.findall(text)
             if urls:
+                msg_dt = message.date.astimezone(TUNIS)
+                now_tn = datetime.now(TUNIS)
                 for rule in cfg["link_relays"]:
                     if matches_telegram_chat(message.chat_id, username, rule["tg_channel_id"]):
+                        send_time = rule.get("send_time")
+                        hold = bool(
+                            send_time
+                            and msg_dt.date() == now_tn.date()
+                            and now_tn.strftime("%H:%M") < send_time
+                        )
+                        if hold:
+                            pending_additions.setdefault(rule["id"], []).extend(
+                                {"k": short_id(), "url": u, "date": msg_dt.date().isoformat()} for u in urls
+                            )
+                            continue
                         channel = bot.get_channel(rule["discord_channel_id"])
                         templates = rule.get("templates") or [rule.get("template", "{link}")]
                         if channel and templates:
                             idx = rule.get("current_index", 0)
                             for url in urls:
-                                idx = idx % len(templates)
+                                tpl, next_idx = pick_template(rule, templates, msg_dt.date(), idx)
                                 try:
-                                    await channel.send(templates[idx].replace("{link}", url))
-                                    idx += 1
+                                    await channel.send(tpl.replace("{link}", url))
+                                    idx = next_idx
                                 except Exception as e:
                                     print(f"[Link Relay Error] {rule['id']}: {e}")
-                            index_updates[rule["id"]] = idx % len(templates)
+                            index_updates[rule["id"]] = idx
 
             # --- ACTION 2: FILE RELAYS (ORIGINAL FILENAME ONLY) ---
             if message.file:
@@ -405,6 +506,8 @@ async def process_message(message, username) -> None:
             for r in c["link_relays"]:
                 if r["id"] in index_updates:
                     r["current_index"] = index_updates[r["id"]]
+                if r["id"] in pending_additions:
+                    r.setdefault("pending", []).extend(pending_additions[r["id"]])
         cm.update_config(apply)
 
 
