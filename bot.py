@@ -1,6 +1,7 @@
 import os
 import re
 import uuid
+import unicodedata
 import asyncio
 from typing import Optional
 from datetime import datetime, timedelta, timezone
@@ -117,10 +118,36 @@ def text_has_keyword(rule, text: str) -> bool:
     return any(k.lower() in low for k in keywords)
 
 
-def file_name_matches(rule, name: str) -> bool:
+_AR_DIACRITICS = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640\u200c\u200d\u200e\u200f]")
+
+
+def norm_text(text: str) -> str:
+    """Loose form for matching: Unicode NFKC, no Arabic diacritics/tatweel, unified alef/ya/ta-marbuta,
+    '_' '-' '.' treated as spaces, collapsed whitespace, lowercase."""
+    t = unicodedata.normalize("NFKC", text or "")
+    t = _AR_DIACRITICS.sub("", t)
+    t = re.sub("[إأآٱ]", "ا", t).replace("ى", "ي").replace("ة", "ه")
+    t = re.sub(r"[_\-–—.]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip().lower()
+
+
+def file_name_matches(rule, name: str, caption: str = "") -> bool:
+    """A filter matches if it appears in the file name or in the post's text (caption).
+    Extensions like '.pdf' are checked on the file name only."""
     filters = rule.get("file_filters") or split_list(rule.get("file_filter", "*")) or ["*"]
-    low = (name or "").lower()
-    return any(f == "*" or f.lower() in low for f in filters)
+    low_name = (name or "").lower()
+    n_name, n_caption = norm_text(name), norm_text(caption)
+    for f in filters:
+        if f == "*":
+            return True
+        if f.startswith(".") and " " not in f:
+            if low_name.endswith(f.lower()):
+                return True
+            continue
+        nf = norm_text(f)
+        if nf and (nf in n_name or nf in n_caption):
+            return True
+    return False
 
 
 AR_DAYS = ["الإثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
@@ -187,10 +214,27 @@ async def send_file(message, original_name, rules) -> bool:
     try:
         local_path = await message.download_media(
             file=os.path.join(DOWNLOAD_DIR, f"{short_id()}_{os.path.basename(original_name)}"))
+        size_mb = os.path.getsize(local_path) / 1024 / 1024
         for rule in rules:
-            target_ch = bot.get_channel(rule.get("discord_channel_id") or rule.get("file_channel_id"))
-            if target_ch:
+            target_id = rule.get("discord_channel_id") or rule.get("file_channel_id")
+            target_ch = bot.get_channel(target_id)
+            if not target_ch:
+                print(f"[File Relay] {rule['id']}: Discord channel {target_id} not found (bot can't see it)")
+                ok = False
+                continue
+            try:
                 await target_ch.send(file=discord.File(local_path, filename=original_name))
+                print(f"[File Relay] {rule['id']}: sent '{original_name}' ({size_mb:.1f} MB)")
+            except discord.HTTPException as e:
+                if e.status == 413:
+                    # Discord upload limit (10 MB on servers without boosts): post a link instead.
+                    uname = getattr(message.chat, "username", None) if getattr(message, "chat", None) else None
+                    link = f"https://t.me/{uname}/{message.id}" if uname else "(open it in Telegram)"
+                    await target_ch.send(f"📎 **{original_name}** ({size_mb:.1f} MB) is too big for Discord.\n{link}")
+                    print(f"[File Relay] {rule['id']}: '{original_name}' too big ({size_mb:.1f} MB), sent link")
+                else:
+                    ok = False
+                    print(f"[File Relay Error] {rule['id']}: Discord said {e.status}: {e.text}")
     except Exception as e:
         ok = False
         print(f"[File Relay Error]: {e}")
@@ -729,7 +773,8 @@ async def daily_loop_scheduler():
         if channel and messages:
             idx = loop.get("current_index", 0) % len(messages)
             try:
-                await channel.send(messages[idx])
+                text = messages[idx]
+                await channel.send(text if text.lstrip().startswith("#") else f"### {text}")
             except Exception as e:
                 print(f"[Daily Loop Error] {loop['id']}: {e}")
                 continue
@@ -810,12 +855,13 @@ async def process_message(message, username) -> None:
             if message.file:
                 original_name = file_display_name(message)
                 post_day = message.date.astimezone(TUNIS).date()
-                matching_rules = [
-                    r for r in cfg["file_relays"]
-                    if matches_telegram_chat(message.chat_id, username, r["tg_channel_id"])
-                    and file_name_matches(r, original_name)
-                    and in_days(r, post_day)
-                ]
+                channel_rules = [r for r in cfg["file_relays"]
+                                 if matches_telegram_chat(message.chat_id, username, r["tg_channel_id"])]
+                matching_rules = [r for r in channel_rules
+                                  if file_name_matches(r, original_name, text) and in_days(r, post_day)]
+                if channel_rules:
+                    print(f"[File Seen] '{original_name}' on {post_day} → "
+                          f"{'matches ' + ', '.join(r['id'] for r in matching_rules) if matching_rules else 'no rule matched'}")
                 if matching_rules:
                     await send_file(message, original_name, matching_rules)
 
@@ -947,7 +993,7 @@ async def scan_today_for_rule(rule_id: str) -> str:
         else:
             if msg.file and in_days(rule, msg_day):
                 name = file_display_name(msg)
-                if file_name_matches(rule, name) and await send_file(msg, name, [rule]):
+                if file_name_matches(rule, name, text) and await send_file(msg, name, [rule]):
                     sent += 1
 
     def apply(c, rid=rule_id, idx=idx, new_pending=new_pending):
