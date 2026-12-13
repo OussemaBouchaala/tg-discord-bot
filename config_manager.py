@@ -49,18 +49,6 @@ def _with_defaults(data: Dict[str, Any]) -> Dict[str, Any]:
     return data
 
 
-def _fetch_from_gist() -> Dict[str, Any]:
-    resp = requests.get(_url(), headers=_headers(), timeout=15)
-    resp.raise_for_status()
-    files = resp.json().get("files", {})
-    if GIST_FILENAME not in files:
-        raise RuntimeError(f"Gist has no file named {GIST_FILENAME}")
-    content = (files[GIST_FILENAME].get("content") or "").strip()
-    if not content or content == "{}":
-        return copy.deepcopy(DEFAULT_CONFIG)
-    return _with_defaults(json.loads(content))
-
-
 def load_config() -> Dict[str, Any]:
     """Return a private copy of the config. Raises if the Gist cannot be read
     and nothing is cached, so a network error never resets saved rules."""
@@ -86,17 +74,40 @@ def save_config(data: Dict[str, Any]) -> None:
         _cache = copy.deepcopy(data)
         _cache_time = time.time()
 
+def _fetch_from_gist() -> Dict[str, Any]:
+    last_err = None
+    for attempt in range(3):
+        try:
+            resp = requests.get(_url(), headers=_headers(), timeout=15)
+            resp.raise_for_status()
+            files = resp.json().get("files", {})
+            if GIST_FILENAME not in files:
+                raise RuntimeError(f"Gist has no file named {GIST_FILENAME}")
+            content = (files[GIST_FILENAME].get("content") or "").strip()
+            if not content or content == "{}":
+                return copy.deepcopy(DEFAULT_CONFIG)
+            return _with_defaults(json.loads(content))
+        except Exception as e:
+            last_err = e
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
+    raise last_err
+
 
 def update_config(fn) -> Dict[str, Any]:
-    """Re-read the latest config, apply fn(cfg) to it, and save.
-    Use after awaits so changes made meanwhile are not overwritten."""
-    global _cache_time
-    _cache_time = 0.0  # force a fresh read
-    cfg = load_config()
-    fn(cfg)
-    save_config(cfg)
-    return cfg
-
+    """Re-read the latest config, apply fn(cfg) to it, and save atomically."""
+    global _cache, _cache_time
+    with _lock:
+        _cache = _fetch_from_gist()
+        _cache_time = time.time()
+        cfg = copy.deepcopy(_cache)
+        fn(cfg)
+        payload = {"files": {GIST_FILENAME: {"content": json.dumps(cfg, indent=2, ensure_ascii=False)}}}
+        resp = requests.patch(_url(), headers=_headers(), json=payload, timeout=15)
+        resp.raise_for_status()
+        _cache = copy.deepcopy(cfg)
+        _cache_time = time.time()
+        return copy.deepcopy(cfg)
 
 def is_timestamp_paused(iso_str: Optional[str]) -> bool:
     if not iso_str:
