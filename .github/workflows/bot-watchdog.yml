@@ -1,0 +1,63 @@
+# Checks the bot every 30 minutes and redeploys it on Render if it stays down.
+# Location in the repo: .github/workflows/bot-watchdog.yml
+# Required repository secret: RENDER_DEPLOY_HOOK_URL
+name: Bot watchdog
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: bot-watchdog
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check health and redeploy if down
+        shell: bash
+        env:
+          HEALTH_URL: https://tg-discord-bot.onrender.com/health
+          DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          RETRY_DELAY: "30"
+        run: |
+          # Succeeds as soon as /health returns 200; $1 is the number of tries.
+          wait_healthy() {
+            local tries="$1" i code
+            for ((i = 1; i <= tries; i++)); do
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 90 "$HEALTH_URL" || true)
+              echo "Check $i/$tries: HTTP $code"
+              if [ "$code" = "200" ]; then return 0; fi
+              if [ "$i" -lt "$tries" ]; then sleep "$RETRY_DELAY"; fi
+            done
+            return 1
+          }
+
+          if [ -z "$DEPLOY_HOOK" ]; then
+            echo "::error::The RENDER_DEPLOY_HOOK_URL secret is not set."
+            exit 1
+          fi
+
+          if wait_healthy 5; then
+            echo "Bot is up."
+            exit 0
+          fi
+
+          echo "::warning::Bot is down. Starting a Render deploy."
+          if ! curl -fs -o /dev/null --max-time 30 -X POST "$DEPLOY_HOOK"; then
+            echo "::error::Render did not accept the deploy request."
+            exit 1
+          fi
+
+          sleep "$RETRY_DELAY"
+          if wait_healthy 10; then
+            echo "Bot is back up."
+          else
+            echo "::error::Bot is still down after the deploy. Check the Render logs."
+            exit 1
+          fi
